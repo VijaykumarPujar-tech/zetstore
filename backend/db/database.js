@@ -1,57 +1,58 @@
-const path = require('path');
-const fs = require('fs');
-const Database = require('better-sqlite3');
+const { Pool } = require('pg');
 
-const dbPath = process.env.DB_PATH || path.join(__dirname, '..', 'data', 'zetstore.db');
-const dbDir = path.dirname(dbPath);
-if (!fs.existsSync(dbDir)) {
-  fs.mkdirSync(dbDir, { recursive: true });
+if (!process.env.DATABASE_URL) {
+  throw new Error('DATABASE_URL must be set to connect to PostgreSQL.');
 }
 
-const db = new Database(dbPath);
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  max: 5,
+});
 
-// Production pragmas for concurrency and relational integrity
-db.pragma('journal_mode = WAL');
-db.pragma('foreign_keys = ON');
+pool.on('error', (error) => {
+  console.error('Unexpected PostgreSQL pool error:', error);
+});
 
-// Initialize schema
-db.exec(`
+const schema = `
   CREATE TABLE IF NOT EXISTS products (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     category TEXT NOT NULL,
-    price REAL NOT NULL CHECK(price >= 0),
+    price DOUBLE PRECISION NOT NULL CHECK(price >= 0),
     stock INTEGER NOT NULL CHECK(stock >= 0),
     image TEXT NOT NULL,
     description TEXT NOT NULL,
-    specs TEXT NOT NULL,
-    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    specs JSONB NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
   );
 
   CREATE TABLE IF NOT EXISTS cart_items (
     session_id TEXT NOT NULL,
-    product_id TEXT NOT NULL,
+    product_id TEXT NOT NULL REFERENCES products(id) ON DELETE CASCADE,
     quantity INTEGER NOT NULL CHECK(quantity > 0),
-    updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
-    PRIMARY KEY (session_id, product_id),
-    FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (session_id, product_id)
   );
 
   CREATE TABLE IF NOT EXISTS users (
     id TEXT PRIMARY KEY,
     full_name TEXT NOT NULL,
-    email TEXT NOT NULL COLLATE NOCASE UNIQUE,
+    email TEXT NOT NULL UNIQUE,
     password_hash TEXT NOT NULL,
     password_salt TEXT NOT NULL,
-    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    phone TEXT NOT NULL DEFAULT '',
+    address TEXT NOT NULL DEFAULT '',
+    city TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT '',
+    postal_code TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
   );
 
   CREATE TABLE IF NOT EXISTS auth_sessions (
     token_hash TEXT PRIMARY KEY,
-    user_id TEXT NOT NULL,
-    expires_at TEXT NOT NULL,
-    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    expires_at TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
   );
 
   CREATE TABLE IF NOT EXISTS orders (
@@ -65,39 +66,46 @@ db.exec(`
     city TEXT NOT NULL,
     state TEXT NOT NULL,
     postal_code TEXT NOT NULL,
-    notes TEXT DEFAULT '',
-    subtotal REAL NOT NULL,
-    tax REAL NOT NULL,
-    shipping REAL NOT NULL,
-    total REAL NOT NULL,
+    notes TEXT NOT NULL DEFAULT '',
+    subtotal DOUBLE PRECISION NOT NULL,
+    tax DOUBLE PRECISION NOT NULL,
+    shipping DOUBLE PRECISION NOT NULL,
+    total DOUBLE PRECISION NOT NULL,
     payment_status TEXT NOT NULL,
-    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
   );
 
   CREATE TABLE IF NOT EXISTS order_items (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    order_id TEXT NOT NULL,
+    id SERIAL PRIMARY KEY,
+    order_id TEXT NOT NULL REFERENCES orders(order_id) ON DELETE CASCADE,
     product_id TEXT NOT NULL,
     product_name TEXT NOT NULL,
-    unit_price REAL NOT NULL,
+    unit_price DOUBLE PRECISION NOT NULL,
     quantity INTEGER NOT NULL CHECK(quantity > 0),
-    line_total REAL NOT NULL,
-    FOREIGN KEY (order_id) REFERENCES orders(order_id) ON DELETE CASCADE
+    line_total DOUBLE PRECISION NOT NULL
   );
-`);
+`;
 
-const userColumns = new Set(
-  db.prepare('PRAGMA table_info(users)').all().map((column) => column.name)
-);
-for (const [column, definition] of Object.entries({
-  phone: "TEXT NOT NULL DEFAULT ''",
-  address: "TEXT NOT NULL DEFAULT ''",
-  city: "TEXT NOT NULL DEFAULT ''",
-  state: "TEXT NOT NULL DEFAULT ''",
-  postal_code: "TEXT NOT NULL DEFAULT ''",
-})) {
-  if (!userColumns.has(column)) {
-    db.exec(`ALTER TABLE users ADD COLUMN ${column} ${definition}`);
+async function query(text, values) {
+  return pool.query(text, values);
+}
+
+async function withTransaction(callback) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const result = await callback(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (error) {
+    try {
+      await client.query('ROLLBACK');
+    } catch (rollbackError) {
+      console.error('Failed to roll back PostgreSQL transaction:', rollbackError);
+    }
+    throw error;
+  } finally {
+    client.release();
   }
 }
 
@@ -301,88 +309,58 @@ const TAX_RATE = 0.18;
 const FREE_SHIPPING_THRESHOLD = 2500;
 const FLAT_SHIPPING_FEE = 99;
 
-const legacySeedPrices = {
-  'prod-001': [49.99, 4199],
-  'prod-002': [29.5, 2499],
-  'prod-003': [74, 6199],
-  'prod-004': [38.25, 3199],
-  'prod-005': [24.99, 2099],
-  'prod-006': [18.75, 1599],
-};
-const migrateLegacyCurrency = db.transaction(() => {
-  const migrateProductPrice = db.prepare(
-    'UPDATE products SET price = ? WHERE id = ? AND price = ?'
-  );
-  const migrateOrderItemPrice = db.prepare(`
-    UPDATE order_items
-    SET unit_price = ?, line_total = ROUND(? * quantity, 2)
-    WHERE product_id = ? AND unit_price = ?
+async function initializeDatabase() {
+  await pool.query(schema);
+  await pool.query(`
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS phone TEXT NOT NULL DEFAULT '';
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS address TEXT NOT NULL DEFAULT '';
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS city TEXT NOT NULL DEFAULT '';
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS state TEXT NOT NULL DEFAULT '';
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS postal_code TEXT NOT NULL DEFAULT '';
+    CREATE INDEX IF NOT EXISTS orders_session_created_idx
+      ON orders (session_id, created_at DESC, order_id DESC);
+    CREATE INDEX IF NOT EXISTS auth_sessions_expiry_idx
+      ON auth_sessions (expires_at);
   `);
 
-  for (const [productId, [legacyPrice, inrPrice]] of Object.entries(legacySeedPrices)) {
-    migrateProductPrice.run(inrPrice, productId, legacyPrice);
-    migrateOrderItemPrice.run(inrPrice, inrPrice, productId, legacyPrice);
-  }
+  await withTransaction(async (client) => {
+    for (const item of seedProducts) {
+      await client.query(
+        `INSERT INTO products (id, name, category, price, stock, image, description, specs)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         ON CONFLICT (id) DO NOTHING`,
+        [
+          item.id,
+          item.name,
+          item.category,
+          item.price,
+          item.stock,
+          item.image,
+          item.description,
+          item.specs,
+        ]
+      );
+    }
+  });
+}
 
-  const productIds = Object.keys(legacySeedPrices);
-  const placeholders = productIds.map(() => '?').join(', ');
-  const orderIds = db
-    .prepare(
-      `SELECT DISTINCT order_id FROM order_items WHERE product_id IN (${placeholders})`
-    )
-    .all(...productIds);
-  const getSubtotal = db.prepare(
-    'SELECT ROUND(SUM(line_total), 2) AS subtotal FROM order_items WHERE order_id = ?'
-  );
-  const updateOrderTotals = db.prepare(`
-    UPDATE orders SET subtotal = ?, tax = ?, shipping = ?, total = ?
-    WHERE order_id = ?
-  `);
-
-  for (const { order_id: orderId } of orderIds) {
-    const subtotal = getSubtotal.get(orderId).subtotal || 0;
-    const tax = Number((subtotal * TAX_RATE).toFixed(2));
-    const shipping =
-      subtotal === 0 || subtotal >= FREE_SHIPPING_THRESHOLD ? 0 : FLAT_SHIPPING_FEE;
-    updateOrderTotals.run(
-      subtotal,
-      tax,
-      shipping,
-      Number((subtotal + tax + shipping).toFixed(2)),
-      orderId
-    );
-  }
-});
-migrateLegacyCurrency();
-
-const insertProduct = db.prepare(`
-  INSERT OR IGNORE INTO products (id, name, category, price, stock, image, description, specs)
-  VALUES (@id, @name, @category, @price, @stock, @image, @description, @specs)
-`);
-const seedTx = db.transaction((items) => {
-  for (const item of items) {
-    insertProduct.run({ ...item, specs: JSON.stringify(item.specs) });
-  }
-});
-seedTx(seedProducts);
-
-function getCartDetails(sessionId) {
-  const rows = db
-    .prepare(
-      `
-      SELECT c.product_id as productId, c.quantity,
+async function getCartDetails(sessionId, database = pool) {
+  const { rows } = await database.query(
+    `
+      SELECT c.product_id AS "productId", c.quantity,
              p.name, p.price, p.image, p.stock
       FROM cart_items c
       JOIN products p ON p.id = c.product_id
-      WHERE c.session_id = ?
+      WHERE c.session_id = $1
       ORDER BY c.updated_at ASC
-    `
-    )
-    .all(sessionId);
+    `,
+    [sessionId]
+  );
 
   const items = rows.map((row) => ({
     ...row,
-    lineTotal: Number((row.price * row.quantity).toFixed(2)),
+    price: Number(row.price),
+    lineTotal: Number((Number(row.price) * row.quantity).toFixed(2)),
   }));
 
   const subtotal = Number(
@@ -405,8 +383,15 @@ function getCartDetails(sessionId) {
   };
 }
 
+async function closeDatabase() {
+  await pool.end();
+}
+
 module.exports = {
-  db,
-  dbPath,
+  closeDatabase,
   getCartDetails,
+  initializeDatabase,
+  pool,
+  query,
+  withTransaction,
 };

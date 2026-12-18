@@ -1,7 +1,7 @@
 const express = require('express');
 const { v4: uuidv4 } = require('uuid');
 const router = express.Router();
-const { db, getCartDetails } = require('../db/database');
+const { getCartDetails, query, withTransaction } = require('../db/database');
 const { validateCheckoutPayload } = require('../utils/validators');
 const { requireAuth } = require('../middleware/auth');
 const { getSessionId } = require('../utils/sessions');
@@ -38,8 +38,8 @@ function formatOrderResponse(orderRow, itemRows) {
   };
 }
 
-// POST /api/orders (atomic SQLite transaction)
-router.post('/', requireAuth, (req, res, next) => {
+// POST /api/orders (atomic PostgreSQL transaction)
+router.post('/', requireAuth, async (req, res, next) => {
   try {
     const sessionId = getSessionId(req);
     const { isValid, errors } = validateCheckoutPayload(req.body);
@@ -47,22 +47,20 @@ router.post('/', requireAuth, (req, res, next) => {
       return res.status(400).json({ error: 'Validation failed', details: errors });
     }
 
-    const placeOrderTx = db.transaction(() => {
-      const cartSummary = getCartDetails(sessionId);
+    const orderId = await withTransaction(async (client) => {
+      const cartSummary = await getCartDetails(sessionId, client);
       if (cartSummary.items.length === 0) {
         const err = new Error('Cannot place an order with an empty cart.');
         err.statusCode = 400;
         throw err;
       }
 
-      // Verify sufficient stock for every line item
-      const checkStock = db.prepare('SELECT stock, name FROM products WHERE id = ?');
-      const decrementStock = db.prepare(
-        'UPDATE products SET stock = stock - ? WHERE id = ? AND stock >= ?'
-      );
-
       for (const item of cartSummary.items) {
-        const product = checkStock.get(item.productId);
+        const { rows } = await client.query(
+          'SELECT stock, name FROM products WHERE id = $1 FOR UPDATE',
+          [item.productId]
+        );
+        const product = rows[0];
         if (!product || product.stock < item.quantity) {
           const err = new Error(
             `Insufficient stock for "${item.name}". Available: ${product ? product.stock : 0}.`
@@ -74,15 +72,15 @@ router.post('/', requireAuth, (req, res, next) => {
 
       const orderId = `ZTW-${uuidv4().slice(0, 8).toUpperCase()}`;
       const paymentStatus = 'NOT_REQUIRED (Out of Scope)';
-      const createdAt = new Date().toISOString();
+      const createdAt = new Date();
 
-      db.prepare(`
+      await client.query(`
         INSERT INTO orders (
           order_id, session_id, status, full_name, email, phone,
           address, city, state, postal_code, notes,
           subtotal, tax, shipping, total, payment_status, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+      `, [
         orderId,
         sessionId,
         'CONFIRMED',
@@ -100,56 +98,72 @@ router.post('/', requireAuth, (req, res, next) => {
         cartSummary.total,
         paymentStatus,
         createdAt
-      );
-
-      const insertOrderItem = db.prepare(`
-        INSERT INTO order_items (order_id, product_id, product_name, unit_price, quantity, line_total)
-        VALUES (?, ?, ?, ?, ?, ?)
-      `);
+      ]);
 
       for (const item of cartSummary.items) {
-        insertOrderItem.run(
+        await client.query(`
+          INSERT INTO order_items (order_id, product_id, product_name, unit_price, quantity, line_total)
+          VALUES ($1, $2, $3, $4, $5, $6)
+        `, [
           orderId,
           item.productId,
           item.name,
           item.price,
           item.quantity,
-          item.lineTotal
+          item.lineTotal,
+        ]);
+        const updated = await client.query(
+          'UPDATE products SET stock = stock - $1 WHERE id = $2 AND stock >= $1',
+          [item.quantity, item.productId]
         );
-        decrementStock.run(item.quantity, item.productId, item.quantity);
+        if (updated.rowCount !== 1) {
+          const err = new Error(`Insufficient stock for "${item.name}".`);
+          err.statusCode = 400;
+          throw err;
+        }
       }
 
-      // Clear session cart atomically
-      db.prepare('DELETE FROM cart_items WHERE session_id = ?').run(sessionId);
-
+      await client.query('DELETE FROM cart_items WHERE session_id = $1', [sessionId]);
       return orderId;
     });
 
-    const orderId = placeOrderTx();
-    const orderRow = db.prepare('SELECT * FROM orders WHERE order_id = ?').get(orderId);
-    const itemRows = db.prepare('SELECT * FROM order_items WHERE order_id = ?').all(orderId);
+    const { rows: orderRows } = await query(
+      'SELECT * FROM orders WHERE order_id = $1',
+      [orderId]
+    );
+    const { rows: itemRows } = await query(
+      'SELECT * FROM order_items WHERE order_id = $1 ORDER BY id ASC',
+      [orderId]
+    );
 
-    res.status(201).json(formatOrderResponse(orderRow, itemRows));
+    res.status(201).json(formatOrderResponse(orderRows[0], itemRows));
   } catch (err) {
     next(err);
   }
 });
 
 // GET /api/orders/:orderId
-router.get('/:orderId', (req, res) => {
-  const orderRow = db
-    .prepare('SELECT * FROM orders WHERE order_id = ? AND session_id = ?')
-    .get(req.params.orderId, getSessionId(req));
+router.get('/:orderId', async (req, res, next) => {
+  try {
+    const { rows: orderRows } = await query(
+      'SELECT * FROM orders WHERE order_id = $1 AND session_id = $2',
+      [req.params.orderId, getSessionId(req)]
+    );
+    const orderRow = orderRows[0];
 
-  if (!orderRow) {
-    return res.status(404).json({ error: 'Order not found.' });
+    if (!orderRow) {
+      return res.status(404).json({ error: 'Order not found.' });
+    }
+
+    const { rows: itemRows } = await query(
+      'SELECT * FROM order_items WHERE order_id = $1 ORDER BY id ASC',
+      [req.params.orderId]
+    );
+
+    res.json(formatOrderResponse(orderRow, itemRows));
+  } catch (error) {
+    next(error);
   }
-
-  const itemRows = db
-    .prepare('SELECT * FROM order_items WHERE order_id = ?')
-    .all(req.params.orderId);
-
-  res.json(formatOrderResponse(orderRow, itemRows));
 });
 
 module.exports = router;

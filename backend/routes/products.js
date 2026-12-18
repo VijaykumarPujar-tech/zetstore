@@ -1,52 +1,67 @@
 const express = require('express');
 const router = express.Router();
-const { db } = require('../db/database');
+const { query } = require('../db/database');
 
 function parseProduct(row) {
   return {
     ...row,
-    specs: JSON.parse(row.specs || '{}'),
+    specs: typeof row.specs === 'string' ? JSON.parse(row.specs || '{}') : row.specs,
   };
 }
 
 // GET /api/products?search=&category=
-router.get('/', (req, res) => {
-  const { search = '', category = '' } = req.query;
-  const conditions = [];
-  const params = [];
+router.get('/', async (req, res, next) => {
+  try {
+    const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
+    const category = typeof req.query.category === 'string' ? req.query.category.trim() : '';
+    const conditions = [];
+    const params = [];
 
-  if (category && category !== 'All') {
-    conditions.push('LOWER(category) = LOWER(?)');
-    params.push(category.trim());
+    if (category && category !== 'All') {
+      params.push(category);
+      conditions.push(`LOWER(category) = LOWER($${params.length})`);
+    }
+
+    if (search) {
+      const pattern = `%${search}%`;
+      params.push(pattern, pattern);
+      conditions.push(
+        `(name ILIKE $${params.length - 1} OR description ILIKE $${params.length})`
+      );
+    }
+
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const { rows } = await query(
+      `SELECT id, name, category, price, stock, image, description, specs
+       FROM products ${whereClause} ORDER BY id ASC`,
+      params
+    );
+    const categoryResult = await query(
+      'SELECT DISTINCT category FROM products ORDER BY category ASC'
+    );
+    const categories = ['All', ...categoryResult.rows.map((row) => row.category)];
+
+    res.json({ products: rows.map(parseProduct), categories });
+  } catch (error) {
+    next(error);
   }
-
-  if (search.trim()) {
-    conditions.push('(LOWER(name) LIKE ? OR LOWER(description) LIKE ?)');
-    const pattern = `%${search.trim().toLowerCase()}%`;
-    params.push(pattern, pattern);
-  }
-
-  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-  const rows = db
-    .prepare(`SELECT id, name, category, price, stock, image, description, specs FROM products ${whereClause} ORDER BY id ASC`)
-    .all(...params);
-
-  const categoryRows = db.prepare('SELECT DISTINCT category FROM products ORDER BY category ASC').all();
-  const categories = ['All', ...categoryRows.map((r) => r.category)];
-
-  res.json({ products: rows.map(parseProduct), categories });
 });
 
 // GET /api/products/:id
-router.get('/:id', (req, res) => {
-  const row = db
-    .prepare('SELECT id, name, category, price, stock, image, description, specs FROM products WHERE id = ?')
-    .get(req.params.id);
+router.get('/:id', async (req, res, next) => {
+  try {
+    const { rows } = await query(
+      'SELECT id, name, category, price, stock, image, description, specs FROM products WHERE id = $1',
+      [req.params.id]
+    );
 
-  if (!row) {
-    return res.status(404).json({ error: 'Product not found.' });
+    if (rows.length === 0) {
+      return res.status(404).json({ error: 'Product not found.' });
+    }
+    res.json(parseProduct(rows[0]));
+  } catch (error) {
+    next(error);
   }
-  res.json(parseProduct(row));
 });
 
 module.exports = router;

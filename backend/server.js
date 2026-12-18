@@ -1,8 +1,14 @@
+require('dotenv').config();
+
 const express = require('express');
 const cors = require('cors');
 const helmet = require('helmet');
 const { rateLimit } = require('express-rate-limit');
-const { db, dbPath } = require('./db/database');
+const {
+  closeDatabase,
+  initializeDatabase,
+  pool,
+} = require('./db/database');
 const authRouter = require('./routes/auth');
 const accountRouter = require('./routes/account');
 const productsRouter = require('./routes/products');
@@ -37,13 +43,17 @@ const authRateLimit = rateLimit({
 app.use(['/api/auth/login', '/api/auth/register'], authRateLimit);
 
 // Health check for deployment platforms (Render/Railway)
-app.get('/api/health', (req, res) => {
-  const dbCheck = db.prepare('SELECT 1 as ok').get();
-  res.json({
-    status: 'ok',
-    database: dbCheck.ok === 1 ? 'connected' : 'error',
-    timestamp: new Date().toISOString(),
-  });
+app.get('/api/health', async (req, res, next) => {
+  try {
+    const { rows } = await pool.query('SELECT 1 AS ok');
+    res.json({
+      status: 'ok',
+      database: rows[0].ok === 1 ? 'connected' : 'error',
+      timestamp: new Date().toISOString(),
+    });
+  } catch (error) {
+    next(error);
+  }
 });
 
 app.use('/api/auth', authRouter);
@@ -61,32 +71,50 @@ app.use((req, res) => {
 
 app.use(errorHandler);
 
-const server = app.listen(PORT, () => {
-  console.log(`Server running on http://localhost:${PORT} (SQLite: ${dbPath})`);
-});
-
+let server;
 let shuttingDown = false;
-function shutdown(signal) {
+async function shutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
   console.log(`${signal} received; closing the server.`);
 
   const timeout = setTimeout(() => {
     console.error('Graceful shutdown timed out.');
-    if (db.open) db.close();
     process.exit(1);
   }, 10000);
   timeout.unref();
 
-  server.close((error) => {
-    clearTimeout(timeout);
-    if (db.open) db.close();
-    if (error) {
-      console.error('Error while closing the server:', error);
-      process.exitCode = 1;
+  try {
+    if (server) {
+      await new Promise((resolve, reject) => {
+        server.close((error) => (error ? reject(error) : resolve()));
+      });
     }
-  });
+    await closeDatabase();
+    clearTimeout(timeout);
+  } catch (error) {
+    clearTimeout(timeout);
+    console.error('Error while closing the server:', error);
+    process.exitCode = 1;
+  }
 }
 
 process.once('SIGINT', () => shutdown('SIGINT'));
 process.once('SIGTERM', () => shutdown('SIGTERM'));
+
+async function start() {
+  await initializeDatabase();
+  server = app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Server listening on port ${PORT} (PostgreSQL connected).`);
+  });
+}
+
+start().catch(async (error) => {
+  console.error('Failed to initialize the server:', error);
+  try {
+    await closeDatabase();
+  } catch (closeError) {
+    console.error('Failed to close PostgreSQL pool after startup error:', closeError);
+  }
+  process.exitCode = 1;
+});

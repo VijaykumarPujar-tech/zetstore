@@ -43,9 +43,9 @@ flowchart LR
   subgraph Server["Backend service"]
     Middleware["Express middleware<br/>Security headers · CORS · rate limits"]
     Routes["REST API routes<br/>Auth · catalog · cart · orders"]
-    SQLite["better-sqlite3"]
-    DB[("SQLite database<br/>persistent storage")]
-    Middleware --> Routes --> SQLite --> DB
+    PG["PostgreSQL connection pool<br/>node-postgres"]
+    DB[("PostgreSQL database")]
+    Middleware --> Routes --> PG --> DB
   end
 
   Vite -. serves app .-> UI
@@ -54,18 +54,17 @@ flowchart LR
   APIClient -- "VITE_API_URL in production" --> Middleware
 ```
 
-The frontend is a single-page application. Vite serves it during development; the production build is a static `frontend/dist` directory. The Express API owns authentication, validation, inventory checks, pricing calculations, and persistence. SQLite is initialized and migrated when the backend starts.
+The frontend is a single-page application. Vite serves it during development; the production build is a static `frontend/dist` directory. The Express API owns authentication, validation, inventory checks, pricing calculations, and persistence. PostgreSQL tables are initialized and the catalog is seeded when the backend starts.
 
 ## Project structure
 
 ```text
 zetwerk-ecommerce/
 ├── backend/
-│   ├── db/              # SQLite connection, schema, migrations, seed catalog
+│   ├── db/              # PostgreSQL connection, schema initialization, seed catalog
 │   ├── middleware/      # Authentication and error handling
 │   ├── routes/          # Auth, account, products, cart, and orders endpoints
 │   ├── utils/           # Session handling and request validation
-│   ├── data/            # Local SQLite database (generated; do not commit)
 │   ├── .env.example     # Backend configuration example
 │   └── server.js        # Express app and HTTP server
 ├── frontend/
@@ -90,15 +89,26 @@ zetwerk-ecommerce/
 
 Run each service in its own terminal from the project root.
 
-Install dependencies and start the backend:
+Install PostgreSQL locally and create an empty database named `zetstore`. Then install dependencies and configure the backend:
 
 ```bash
 cd backend
 npm ci
+```
+
+Copy `backend/.env.example` to `backend/.env` and set `DATABASE_URL` to your local PostgreSQL connection string. For example:
+
+```text
+DATABASE_URL=postgresql://postgres:your_password@localhost:5432/zetstore
+```
+
+Start the backend:
+
+```bash
 npm run dev
 ```
 
-The API listens on `http://localhost:5000`. On first start, it creates `backend/data/zetstore.db`, initializes the schema, applies migrations, and seeds missing catalog products. The default development CORS origins are `http://localhost:3000` and `http://127.0.0.1:3000`.
+The API listens on `http://localhost:5000`. On first start, it initializes the PostgreSQL schema and seeds the catalog. The default development CORS origins are `http://localhost:3000` and `http://127.0.0.1:3000`.
 
 In a second terminal, start the frontend:
 
@@ -119,7 +129,7 @@ Backend environment variables (see [`backend/.env.example`](backend/.env.example
 | Variable | Purpose | Default |
 | --- | --- | --- |
 | `PORT` | API listening port | `5000` |
-| `DB_PATH` | SQLite database file path | `backend/data/zetstore.db` (relative to the backend working directory) |
+| `DATABASE_URL` | PostgreSQL connection string | Required |
 | `CORS_ORIGINS` | Comma-separated allowed browser origins | Local development origins in development; none in production |
 | `TRUST_PROXY` | Trust one reverse proxy for client IP detection and rate limiting | `false` |
 
@@ -144,7 +154,7 @@ Signed-in requests send `Authorization: Bearer <token>`. Cart/order requests als
 
 ## Data model and checkout
 
-SQLite stores:
+PostgreSQL stores:
 
 - **Products**: catalog details, specifications, and stock.
 - **Users and auth sessions**: customer credentials/profile and hashed, expiring session tokens.
@@ -155,21 +165,23 @@ Order placement runs in a database transaction: the API validates the checkout p
 
 Customers can cancel a confirmed order within one hour of placement. The API checks the order owner and cancellation deadline, marks the order cancelled, and restores its stock in one transaction. Cancelled orders stay in purchase history and cannot be cancelled again.
 
-The database uses SQLite WAL mode and foreign-key enforcement. Back up the database file and its storage as a unit using a SQLite-aware backup method; do not copy a live database file without accounting for its WAL files.
+The schema uses foreign-key constraints and JSONB for product specifications. Back up the PostgreSQL database regularly and keep its connection string private.
 
 ## Deployment
 
 ### Backend API
 
-Deploy `backend/` as a Node.js web service (for example, on Render):
+Deploy `backend/` as a Node.js web service (for example, on Render), and create a PostgreSQL database in the same region:
 
 - Build command: `npm ci`
 - Start command: `npm start`
 - Use Node.js 20 or newer.
+- Set the backend service's `DATABASE_URL` to the PostgreSQL service's internal connection URL.
+- Set `NODE_ENV=production`.
 - Configure `CORS_ORIGINS` with the deployed frontend origin.
 - Set `TRUST_PROXY=true` when the service is behind one trusted reverse proxy.
-- Attach persistent storage and set `DB_PATH` to a database file on that storage, for example `/var/data/zetstore.db`.
-- Keep a single API instance when using SQLite. Use a shared database such as PostgreSQL if the service needs multiple instances.
+- Set the health check path to `/api/health`.
+- Render's free PostgreSQL databases currently expire after 30 days. Export or upgrade the database before expiry to avoid losing access to its data.
 
 Check `https://<api-host>/api/health` after deployment.
 
@@ -188,10 +200,10 @@ Deploy `frontend/` as a static Vite application (for example, on Vercel):
 
 - The API enables Helmet security headers, origin-based CORS, a 100 KB JSON body limit, and a rate limit on login/registration.
 - Passwords are hashed with Node.js `scrypt`; session tokens are stored hashed and expire after 30 days.
-- Keep secrets and `.env` files out of source control. Use HTTPS in production and restrict database/storage access.
+- Keep secrets and `.env` files out of source control. Use HTTPS in production and restrict database access.
 - Checkout records confirmed orders and receipts, but **payment processing is not integrated**. An order is not evidence of payment.
 - Seed catalog data is for demonstration. Review products, pricing, tax, shipping, privacy, and legal requirements before a public launch.
-- SQLite is suitable for a single API instance with persistent disk storage; it is not a shared database for horizontally scaled instances.
+- Use a managed PostgreSQL database for persistent shared application data; observe the selected provider's free-tier limits and retention policy.
 
 ## Useful commands
 
