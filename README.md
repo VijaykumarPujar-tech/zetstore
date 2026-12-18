@@ -26,17 +26,32 @@ ZetStore is a full-stack storefront for workshop tools, electronics, and supplie
 
 ## Architecture
 
-```text
-Browser
-  React 18 + React Router (Vite frontend)
-         |
-         | /api/* (local Vite proxy) or VITE_API_URL (deployed frontend)
-         v
-  Express REST API
-  security headers | CORS | JSON size limit | auth rate limit
-         |
-         v
-  better-sqlite3 (SQLite database on persistent storage)
+```mermaid
+flowchart LR
+  subgraph Client["Customer browser"]
+    UI["React 18 SPA<br/>React Router"]
+    APIClient["Frontend API client"]
+    UI --> APIClient
+  end
+
+  subgraph Delivery["Frontend delivery"]
+    Vite["Vite dev server<br/>127.0.0.1:3000"]
+    Proxy["Vite /api proxy<br/>(development)"]
+    Static["Production static build<br/>frontend/dist"]
+  end
+
+  subgraph Server["Backend service"]
+    Middleware["Express middleware<br/>Security headers · CORS · rate limits"]
+    Routes["REST API routes<br/>Auth · catalog · cart · orders"]
+    SQLite["better-sqlite3"]
+    DB[("SQLite database<br/>persistent storage")]
+    Middleware --> Routes --> SQLite --> DB
+  end
+
+  Vite -. serves app .-> UI
+  Static -. serves app .-> UI
+  APIClient -- "/api/* in development" --> Proxy --> Middleware
+  APIClient -- "VITE_API_URL in production" --> Middleware
 ```
 
 The frontend is a single-page application. Vite serves it during development; the production build is a static `frontend/dist` directory. The Express API owns authentication, validation, inventory checks, pricing calculations, and persistence. SQLite is initialized and migrated when the backend starts.
